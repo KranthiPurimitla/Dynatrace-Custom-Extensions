@@ -1,5 +1,5 @@
 name: custom:netappcustom
-version: 2.0.0
+version: 2.0.1
 minDynatraceVersion: "1.333"
 
 author:
@@ -187,5 +187,6 @@ python:
 
 
   
+
 
 

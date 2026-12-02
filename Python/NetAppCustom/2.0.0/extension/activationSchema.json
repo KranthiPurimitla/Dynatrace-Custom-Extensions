@@ -46,6 +46,21 @@
             }
           ],
           "maxItems": 1
+        },
+        "ca_bundle": {
+          "displayName": "Trusted CA bundle path (optional)",
+          "description": "Path to a PEM CA bundle on each host running this extension. Leave empty to use the Requests default trust configuration. Certificate verification is always enabled.",
+          "type": "text",
+          "nullable": true,
+          "default": "",
+          "constraints": [
+            {
+              "type": "LENGTH",
+              "minLength": 0,
+              "maxLength": 4096
+            }
+          ],
+          "maxItems": 1
         }
       }
     },
@@ -116,3 +131,4 @@
     }
   }
 }
+
