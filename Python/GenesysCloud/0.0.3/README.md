@@ -583,9 +583,26 @@ Enable `platform_health` and/or `conversations` per monitoring configuration. Th
 
 `GenesysClient.request()` handles, per attempt:
 - **Connection errors**: one retry after a 1-second sleep, then `GenesysApiError`; DNS-resolution failures get a distinct, actionable error message (checks for `getaddrinfo failed` / `NameResolutionError` / `failed to resolve` in the exception text and suggests `nslookup` + proxy env vars).
-- **HTTP 429**: respects the `Retry-After` response header (falling back to `BACKOFF_BASE_SECONDS` if absent), then retries up to `MAX_RETRIES`; `CallTelemetry.record_rate_limited()` is incremented.
+- **HTTP 429**: accepts numeric seconds (including fractional values for compatibility) and HTTP-date `Retry-After` values, as described in [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after). Missing, malformed, negative, or non-finite numeric values fall back to `BACKOFF_BASE_SECONDS` (1.5 seconds). Dates in the past produce a zero-second delay. A valid delay above `MAX_RETRY_DELAY_SECONDS` (60 seconds) stops the current call with `GenesysApiError` instead of sleeping indefinitely or retrying before the server permits it. The regular collector schedule remains unchanged. `CallTelemetry.record_rate_limited()` counts every 429 response.
 - **HTTP 5xx**: exponential backoff (`BACKOFF_BASE_SECONDS ** attempt`), retried up to `MAX_RETRIES`.
 - **HTTP 4xx other than 401**: raised immediately as `GenesysApiError` (no retry — these are not expected to be transient).
+
+Each call makes at most `MAX_RETRIES + 1` API attempts (currently five), including mixed HTTP and connection failures. Connection failures still get at most one retry. No sleep occurs after the last attempt. OAuth token requests have their own 30-second request timeout and are not independently retried. This is an attempt/wait bound, not a total wall-clock deadline for a collection cycle.
+
+API and OAuth errors include the HTTP status or transport exception type without copying server response bodies or raw transport exception messages into application errors or logs. Keep credentials and tenant data out of issue reports and fixtures; the tests use synthetic values only.
+
+#### Offline checks for the shared API client
+
+From `Python/GenesysCloud/0.0.3`, run:
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m pytest -q tests
+python -m ruff check --select E9,F63,F7,F82 genesyscloud tests
+python -m build --wheel --no-isolation
+```
+
+The `Genesys client checks` GitHub Actions workflow runs these checks on Python 3.10 and 3.12 for affected pull requests and main-branch pushes. Tests mock HTTP requests and delays, covering numeric/date/malformed rate-limit headers, excessive waits, retry exhaustion, mixed failures, token refresh, authentication failures, and error redaction. The wheel build checks Python packaging; it does not sign an extension, contact a Genesys tenant, or validate deployment on an ActiveGate. Existing unrelated style issues are outside the focused syntax/undefined-name lint gate.
 - **Success**: returns the parsed JSON body (or `{}` if the response has no content).
 
 ### Failure isolation between phases
@@ -756,3 +773,4 @@ dt-sdk run         # runs the extension against activation.json + secrets.json (
 ### Supported Genesys regions (`genesys_constants.REGIONS`)
 
 `us-east-1`, `us-west-2`, `ca-central-1`, `eu-west-1`, `eu-west-2`, `eu-central-1`, `eu-central-2`, `ap-southeast-2`, `ap-northeast-1`, `ap-south-1`.
+
