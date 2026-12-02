@@ -1,7 +1,10 @@
-import requests
 import base64
 from collections import defaultdict
+
+import requests
 from dynatrace_extension import Extension, Status, StatusValue
+
+from .transport import get_json_response
 
 
 class ExtensionImpl(Extension):
@@ -9,15 +12,14 @@ class ExtensionImpl(Extension):
     def query(self):
         self.logger.info("query() started.")
 
-        for endpoint in self.activation_config["endpoints"]:
-
-            base_url = endpoint["url"].rstrip("/")
-            username = endpoint["username"]
-            password = endpoint["password"]
-
-            self.logger.info(f"Processing NetApp endpoint: {base_url}")
+        for endpoint_index, endpoint in enumerate(self.activation_config["endpoints"], start=1):
+            self.logger.info("Processing NetApp endpoint %s", endpoint_index)
 
             try:
+                base_url = endpoint["url"].rstrip("/")
+                username = endpoint["username"]
+                password = endpoint["password"]
+                ca_bundle = endpoint.get("ca_bundle")
                 # ------------------------------------------------------------------
                 # Build auth headers ONCE (DO NOT change auth logic)
                 # ------------------------------------------------------------------
@@ -33,12 +35,12 @@ class ExtensionImpl(Extension):
                 # ------------------------------------------------------------------
                 # 1. Fetch cluster name explicitly
                 # ------------------------------------------------------------------
-                cluster_name = self.get_cluster_name(base_url, headers)
+                cluster_name = self.get_cluster_name(base_url, headers, ca_bundle)
 
                 # ------------------------------------------------------------------
                 # 2. Fetch CIFS session data
                 # ------------------------------------------------------------------
-                response_json = self.get_cifs_sessions(base_url, headers)
+                response_json = self.get_cifs_sessions(base_url, headers, ca_bundle)
                 records = response_json.get("records", [])
 
                 # ------------------------------------------------------------------
@@ -77,7 +79,7 @@ class ExtensionImpl(Extension):
                 # ------------------------------------------------------------------
                 # 6. Fetch volume space metrics
                 # ------------------------------------------------------------------
-                volumes = self.get_volumes(base_url, headers)
+                volumes = self.get_volumes(base_url, headers, ca_bundle)
 
                 for vol in volumes:
                     volume_name = vol.get("name", "unknown")
@@ -129,14 +131,22 @@ class ExtensionImpl(Extension):
 
                 self.logger.info(
                     f"Metrics collected | "
-                    f"Cluster={cluster_name}, "
                     f"CIFS sessions={len(records)}, "
                     f"Volumes={len(volumes)}"
                 )
 
-            except Exception as e:
+            except requests.exceptions.SSLError:
                 self.logger.error(
-                    f"Failed to collect metrics from {base_url}: {e}"
+                    "TLS verification failed for NetApp endpoint %s. "
+                    "Check the server certificate, hostname and trusted CA bundle.",
+                    endpoint_index,
+                )
+            except Exception as error:
+                # Exceptions can embed URLs, credentials or response bodies.
+                self.logger.error(
+                    "Failed to collect metrics for NetApp endpoint %s (%s).",
+                    endpoint_index,
+                    type(error).__name__,
                 )
 
         self.logger.info("query() ended.")
@@ -144,20 +154,12 @@ class ExtensionImpl(Extension):
     # ----------------------------------------------------------------------
     # Fetch cluster name
     # ----------------------------------------------------------------------
-    def get_cluster_name(self, base_url: str, headers: dict) -> str:
-        url = f"{base_url}/api/cluster"
-        self.logger.debug(f"Fetching cluster info: {url}")
-
-        response = requests.get(
-            url,
-            headers=headers,
-            verify=False,
-            timeout=30
-        )
+    def get_cluster_name(self, base_url: str, headers: dict, ca_bundle: str | None = None) -> str:
+        response = get_json_response(base_url, "/api/cluster", headers, ca_bundle)
 
         if response.status_code != 200:
             self.logger.warning(
-                f"Failed to fetch cluster name: {response.text}"
+                "Failed to fetch cluster name (HTTP %s).", response.status_code
             )
             return "unknown"
 
@@ -166,20 +168,14 @@ class ExtensionImpl(Extension):
     # ----------------------------------------------------------------------
     # Fetch CIFS sessions
     # ----------------------------------------------------------------------
-    def get_cifs_sessions(self, base_url: str, headers: dict):
-        url = f"{base_url}/api/protocols/cifs/sessions"
-        self.logger.debug(f"Calling NetApp API: {url}")
-
-        response = requests.get(
-            url,
-            headers=headers,
-            verify=False,
-            timeout=30
+    def get_cifs_sessions(self, base_url: str, headers: dict, ca_bundle: str | None = None):
+        response = get_json_response(
+            base_url, "/api/protocols/cifs/sessions", headers, ca_bundle
         )
 
         if response.status_code != 200:
-            raise Exception(
-                f"HTTP {response.status_code}: {response.text}"
+            raise RuntimeError(
+                f"NetApp CIFS request failed (HTTP {response.status_code})."
             )
 
         return response.json()
@@ -187,24 +183,17 @@ class ExtensionImpl(Extension):
     # ----------------------------------------------------------------------
     # Fetch volume space metrics
     # ----------------------------------------------------------------------
-    def get_volumes(self, base_url: str, headers: dict):
-        url = (
-            f"{base_url}/api/storage/volumes"
+    def get_volumes(self, base_url: str, headers: dict, ca_bundle: str | None = None):
+        path = (
+            "/api/storage/volumes"
             "?fields=name,svm.name,space.size,space.used,space.available"
         )
 
-        self.logger.debug(f"Calling NetApp API: {url}")
-
-        response = requests.get(
-            url,
-            headers=headers,
-            verify=False,
-            timeout=30
-        )
+        response = get_json_response(base_url, path, headers, ca_bundle)
 
         if response.status_code != 200:
-            raise Exception(
-                f"HTTP {response.status_code}: {response.text}"
+            raise RuntimeError(
+                f"NetApp volume request failed (HTTP {response.status_code})."
             )
 
         return response.json().get("records", [])
@@ -220,3 +209,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
