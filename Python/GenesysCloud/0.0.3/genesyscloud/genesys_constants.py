@@ -126,5 +126,8 @@ BUSINESS_HOURS_END   = 18  # 18:00 local
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_RETRIES = 4
 BACKOFF_BASE_SECONDS = 1.5
+# Stop the current call if Retry-After exceeds this budget; never retry early.
+MAX_RETRY_DELAY_SECONDS = 60
 TOKEN_REFRESH_SKEW_SECONDS = 60
 DEFAULT_PAGE_SIZE = 100
+

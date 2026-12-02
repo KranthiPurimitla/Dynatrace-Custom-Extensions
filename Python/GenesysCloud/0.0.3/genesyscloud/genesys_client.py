@@ -13,9 +13,12 @@ Owns every HTTP concern so collectors never make raw requests:
 Genesys API reference: https://developer.genesys.cloud/platform/api/
 """
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import requests
@@ -32,6 +35,29 @@ class GenesysAuthError(Exception):
 
 class GenesysApiError(Exception):
     """An API call failed after exhausting retries."""
+
+
+def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
+    """Parse delay seconds or an HTTP-date, falling back for invalid values.
+
+    Fractional seconds remain supported for compatibility. Do not truncate a
+    valid long delay here: the caller must stop rather than retry too early.
+    """
+    fallback = constants.BACKOFF_BASE_SECONDS
+    if not value:
+        return fallback
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = (retry_at - (now or datetime.now(timezone.utc))).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+        return max(0.0, delay)
+    return delay if math.isfinite(delay) and delay >= 0 else fallback
 
 
 @dataclass
@@ -126,11 +152,11 @@ class GenesysClient:
                 )
             except requests.RequestException as exc:
                 self.telemetry.record_auth_failure()
-                raise GenesysAuthError(f"Token request failed: {exc}") from exc
+                raise GenesysAuthError(f"Token request failed ({type(exc).__name__})") from None
 
             if resp.status_code != 200:
                 self.telemetry.record_auth_failure()
-                raise GenesysAuthError(f"Token request returned {resp.status_code}: {resp.text[:200]}")
+                raise GenesysAuthError(f"Token request returned {resp.status_code}")
 
             payload = resp.json()
             token = str(payload["access_token"])
@@ -176,18 +202,20 @@ class GenesysClient:
                 self.telemetry.record_error()
                 message = str(exc)
                 if self._is_dns_failure(message):
-                    raise GenesysApiError(self._dns_error_message(method, path, exc)) from exc
-                if connection_retries >= 1:
-                    raise GenesysApiError(f"{method} {path} failed after retry: {exc}") from exc
+                    raise GenesysApiError(self._dns_error_message(method, path)) from None
+                if connection_retries >= 1 or attempt > constants.MAX_RETRIES:
+                    raise GenesysApiError(
+                        f"{method} {path} failed after retry ({type(exc).__name__})"
+                    ) from None
                 connection_retries += 1
-                logger.warning("Connection error on %s; retrying once in 1s: %s", path, exc)
+                logger.warning("Connection error on %s; retrying once in 1s (%s)", path, type(exc).__name__)
                 time.sleep(1)
                 continue
             except requests.RequestException as exc:
                 self.telemetry.record_call((time.perf_counter() - started) * 1000.0)
                 self.telemetry.record_error()
                 if attempt > constants.MAX_RETRIES:
-                    raise GenesysApiError(f"{method} {path} failed: {exc}") from exc
+                    raise GenesysApiError(f"{method} {path} failed ({type(exc).__name__})") from None
                 self._sleep_backoff(attempt)
                 continue
 
@@ -203,10 +231,15 @@ class GenesysClient:
 
             if resp.status_code == 429:
                 self.telemetry.record_rate_limited()
-                retry_after = float(resp.headers.get("Retry-After", constants.BACKOFF_BASE_SECONDS))
-                logger.warning("429 from %s; sleeping %.1fs", path, retry_after)
                 if attempt > constants.MAX_RETRIES:
                     raise GenesysApiError(f"{method} {path}: rate limited after retries")
+                retry_after = retry_after_seconds(resp.headers.get("Retry-After"))
+                if retry_after > constants.MAX_RETRY_DELAY_SECONDS:
+                    raise GenesysApiError(
+                        f"{method} {path}: Retry-After exceeds the "
+                        f"{constants.MAX_RETRY_DELAY_SECONDS}s retry wait limit"
+                    )
+                logger.warning("429 from %s; sleeping %.1fs", path, retry_after)
                 time.sleep(retry_after)
                 continue
 
@@ -220,13 +253,13 @@ class GenesysClient:
 
             if resp.status_code >= 400:
                 self.telemetry.record_error()
-                raise GenesysApiError(f"{method} {path}: {resp.status_code} {resp.text[:200]}")
+                raise GenesysApiError(f"{method} {path}: {resp.status_code}")
 
             return resp.json() if resp.content else {}
 
     @staticmethod
     def _sleep_backoff(attempt: int):
-        time.sleep(constants.BACKOFF_BASE_SECONDS**attempt)
+        time.sleep(min(constants.BACKOFF_BASE_SECONDS**attempt, constants.MAX_RETRY_DELAY_SECONDS))
 
     @staticmethod
     def _is_dns_failure(message: str) -> bool:
@@ -236,10 +269,10 @@ class GenesysClient:
             for marker in ("getaddrinfo failed", "nameresolutionerror", "failed to resolve")
         )
 
-    def _dns_error_message(self, method: str, path: str, exc: Exception) -> str:
+    def _dns_error_message(self, method: str, path: str) -> str:
         host = urlsplit(self._api_base).hostname
         return (
-            f"{method} {path} failed: {exc}. "
+            f"{method} {path} failed. "
             f"DNS resolution failed for '{host}' - the host could not be resolved. "
             f"Check `nslookup {host}` and your HTTPS_PROXY/HTTP_PROXY environment variables."
         )
@@ -266,3 +299,4 @@ class GenesysClient:
 
     def close(self):
         self._session.close()
+
